@@ -1,0 +1,69 @@
+name: build-arm64
+
+# Test build: mapd for the comma 3X (aarch64).
+#
+# gomsgq_ref selects which gomsgq to link against. Leave it EMPTY to build against the
+# stock pinned gomsgq -- which is what you want when validating a change to mapd itself,
+# so the binary under test differs from the shipped one in exactly one respect.
+# Native arm64 runner so cgo builds without a cross toolchain, and the static
+# glibc link matches how the upstream Dockerfile ships the release binary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      gomsgq_ref:
+        description: dirkpetersen/gomsgq branch to link against (EMPTY = stock pinned gomsgq)
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: checkout mapd
+        uses: actions/checkout@v4
+        with:
+          path: mapd
+
+      - name: checkout patched gomsgq
+        if: inputs.gomsgq_ref != ''
+        uses: actions/checkout@v4
+        with:
+          repository: dirkpetersen/gomsgq
+          ref: ${{ inputs.gomsgq_ref }}
+          path: gomsgq
+
+      - name: setup go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.1'
+
+      - name: point mapd at the patched gomsgq
+        if: inputs.gomsgq_ref != ''
+        working-directory: mapd
+        run: go mod edit -replace github.com/pfeiferj/gomsgq=../gomsgq
+
+      - name: test + vet (the change under validation)
+        working-directory: mapd
+        env:
+          GOFLAGS: -mod=mod
+        run: |
+          go vet ./...
+          go test ./... -count=1
+
+      - name: build
+        working-directory: mapd
+        env:
+          GOFLAGS: -mod=mod
+        run: |
+          go build -ldflags="-extldflags=-static -s -w" -o mapd-arm64 .
+          file mapd-arm64
+          sha256sum mapd-arm64 | tee mapd-arm64.sha256
+
+      - name: upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: mapd-arm64
+          path: |
+            mapd/mapd-arm64
+            mapd/mapd-arm64.sha256
+          if-no-files-found: error
