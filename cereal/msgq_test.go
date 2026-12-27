@@ -7,11 +7,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/pfeiferj/gomsgq"
 	"pfeifer.dev/mapd/cereal/custom"
+	"pfeifer.dev/mapd/cereal/log"
+	"pfeifer.dev/mapd/settings"
 )
 
 const (
@@ -28,6 +31,7 @@ func useQueues(t *testing.T, header string) (dir string) {
 	if err := os.Mkdir(dir, 0o775); err != nil {
 		t.Fatal(err)
 	}
+	checkLayoutOnce = sync.Once{}
 	oldPrefix, oldUse := gomsgq.OPENPILOT_PREFIX, gomsgq.USE_MSGQ_PREFIX
 	gomsgq.OPENPILOT_PREFIX, gomsgq.USE_MSGQ_PREFIX = prefix, "true"
 	t.Cleanup(func() {
@@ -58,7 +62,7 @@ func makeQueue(t *testing.T, path string, size int64) {
 }
 
 func TestCheckMsgqLayout(t *testing.T) {
-	const header = "NUM_READERS 25'"
+	const header = "must define NUM_READERS once"
 	for _, tc := range []struct {
 		name   string
 		header string // "" = no msgq.h
@@ -67,6 +71,7 @@ func TestCheckMsgqLayout(t *testing.T) {
 		want   string // "" = accepted
 	}{
 		{"no queue yet", goodHeader, "", 0, ""},
+		{"old number in comments", "// was: #define NUM_READERS 15\n/* #define NUM_READERS 10\n#define NUM_READERS 15 */\n#define NUM_READERS 25 // not 15\n", "", 0, ""},
 		{"comment behind", "#define NUM_READERS 25  // slots\r\n", "", 0, ""},
 		{"own queue", goodHeader, "carState", small + 624, ""},
 		{"other queue", goodHeader, "deviceState", small + 624, ""},
@@ -74,11 +79,13 @@ func TestCheckMsgqLayout(t *testing.T) {
 		{"other queue, 15 readers", goodHeader, "deviceState", small + 384, "deviceState"},
 		{"other big queue, 15 readers", goodHeader, "logMessage", 10*1024*1024 + 384, "logMessage"},
 		{"own queue, other queue size", goodHeader, "carState", medium + 624, "carState"},
-		{"queue stays empty", goodHeader, "deviceState", 0, "0 bytes"},
+		{"other queue, unknown queue size", goodHeader, "deviceState", 3*medium + 624, ""},
+		{"other queue in the making", goodHeader, "deviceState", 0, ""},
 		{"old source", "#define NUM_READERS 15\n", "", 0, header},
 		{"expression", "#define NUM_READERS 25 - 10\n", "", 0, header},
 		{"expression between comments", "#define NUM_READERS 25 /* a */ - 10 /* b */\n", "", 0, header},
-		{"two lines", "/*\n#define NUM_READERS 25\n*/\n#define NUM_READERS 15\n", "", 0, header},
+		{"two lines", "#if X\n#define NUM_READERS 25\n#else\n#define NUM_READERS 15\n#endif\n", "", 0, header},
+		{"only in a comment", "/*\n#define NUM_READERS 25\n*/\n#define NUM_READERS 15\n", "", 0, header},
 		{"no line", "#pragma once\n", "", 0, header},
 		{"no source", "", "", 0, "cannot prove"},
 	} {
@@ -110,7 +117,7 @@ func TestWaitsForAQueueInTheMaking(t *testing.T) {
 	for _, tc := range []struct {
 		size int64
 		good bool
-	}{{small + 624, true}, {small + 384, false}} {
+	}{{small + 624, true}, {small + 384, false}, {0, false}} {
 		dir := useQueues(t, goodHeader)
 		makeQueue(t, dir+"carState", 0)
 		done := make(chan error, 1)
@@ -118,7 +125,7 @@ func TestWaitsForAQueueInTheMaking(t *testing.T) {
 			time.Sleep(200 * time.Millisecond)
 			done <- os.Truncate(dir+"carState", tc.size)
 		}()
-		err := CheckMsgqLayout()
+		err := checkQueue("carState")
 		if truncateErr := <-done; truncateErr != nil {
 			t.Fatal(truncateErr)
 		}
@@ -128,10 +135,65 @@ func TestWaitsForAQueueInTheMaking(t *testing.T) {
 	}
 }
 
+func TestNoQueueFolderIsNoQueue(t *testing.T) {
+	dir := useQueues(t, goodHeader)
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckMsgqLayout(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLaterForeignQueueDoesNotEndMapd(t *testing.T) {
+	dir := useQueues(t, goodHeader)
+	pub := NewPublisher("mapdOut", MapdOutCreator)
+	defer pub.Pub.Msgq.Close()
+	makeQueue(t, dir+"deviceState", small+384)
+	sub := NewSubscriber("carState", CarStateReader, true, false) // a refusal would end this process
+	defer sub.Sub.Msgq.Close()
+}
+
+// The 26th reader resets all slots, as in openpilot's msgq_init_subscriber; the others come back at their next read.
+func TestReader26(t *testing.T) {
+	useQueues(t, goodHeader)
+	pub := NewPublisher("modelV2", func(e log.Event) (log.ModelDataV2, error) { return e.NewModelV2() })
+	defer pub.Pub.Msgq.Close()
+	send := func(frame uint32) {
+		msg, model := pub.NewMessage(true)
+		model.SetFrameId(frame)
+		if err := pub.Send(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subs := make([]Subscriber[log.ModelDataV2], 26)
+	for i := range subs {
+		subs[i] = NewSubscriber("modelV2", ModelV2Reader, false, false)
+		defer subs[i].Sub.Msgq.Close()
+	}
+	if n := *pub.Pub.Msgq.Header.NumReaders; n != 1 {
+		t.Fatalf("%d slots in use after reader 26, want 1", n)
+	}
+	for i := range subs[:24] { // the last one would be reader 26 again
+		subs[i].Read()
+	}
+	send(7)
+	for _, i := range []int{0, 23, 25} {
+		if got, ok := subs[i].Read(); !ok || got.FrameId() != 7 {
+			t.Fatalf("reader %d did not come back", i)
+		}
+	}
+}
+
 func TestQueuesHave25Readers(t *testing.T) {
 	dir := useQueues(t, goodHeader)
 	pub := NewPublisher("mapdOut", MapdOutCreator)
 	defer pub.Pub.Msgq.Close()
+	for _, name := range queueNames {
+		if settings.ServiceQueueSize[name] == 0 {
+			t.Fatalf("no queue size for %s", name)
+		}
+	}
 	subs := make([]Subscriber[custom.MapdOut], 25)
 	for i := range subs {
 		subs[i] = NewSubscriber("mapdOut", MapdOutReader, true, false)
@@ -176,7 +238,7 @@ func TestChild(t *testing.T) {
 
 func TestRefusalEndsTheProcessAndWritesNothing(t *testing.T) {
 	for _, tc := range []struct{ child, header, queue, want string }{
-		{"publisher", "#define NUM_READERS 15\n", "", "NUM_READERS 15"},
+		{"publisher", "#define NUM_READERS 15\n", "", "found [["},
 		{"publisher", goodHeader, "deviceState", "deviceState"},
 		{"subscriber", goodHeader, "deviceState", "deviceState"},
 		{"subscriber", goodHeader, "carState", "carState"},

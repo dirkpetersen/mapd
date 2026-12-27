@@ -5,7 +5,10 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pfeiferj/gomsgq"
@@ -25,11 +28,19 @@ const (
 )
 
 var (
-	numReadersAny  = regexp.MustCompile(`(?m)^.*#\s*(define|undef)\s+NUM_READERS\b.*$`)
-	numReadersGood = regexp.MustCompile(fmt.Sprintf(`^\s*#\s*define\s+NUM_READERS\s+%d\s*(//.*|/\*[^*]*\*/\s*)?$`, msgqReaders))
+	commentPattern    = regexp.MustCompile(`(?s)/\*.*?\*/|//[^\n]*`)
+	numReadersPattern = regexp.MustCompile(`(?m)^\s*#\s*(?:define|undef)\s+NUM_READERS\b(.*)$`)
 
 	// msgq's fake events (tests only) share the prefix but are no queues
 	fakeEventName = regexp.MustCompile(`^msgq_[0-9a-f]{16}$`)
+
+	// every queue that mapd or its cli opens
+	queueNames = []string{
+		"mapdOut", "mapdExtendedOut", "mapdIn", "mapdCli", "carState", "modelV2",
+		"selfdriveState", "gpsLocation", "gpsLocationExternal",
+	}
+
+	checkLayoutOnce sync.Once
 )
 
 // queueDir returns the folder of the queues and the prefix of their file names, as in
@@ -39,25 +50,6 @@ func queueDir() (dir string, filePrefix string) {
 		return shmDir + gomsgq.MSGQ_PREFIX + gomsgq.OPENPILOT_PREFIX + "/", ""
 	}
 	return shmDir, gomsgq.MSGQ_PREFIX
-}
-
-// queueFileSize returns the size of a queue, -1 if it does not exist. Size 0 means that its
-// creator is between open and ftruncate: that is no proof of anything, so wait for the real size.
-func queueFileSize(path string) (int64, error) {
-	for range 50 {
-		info, err := os.Stat(path)
-		if os.IsNotExist(err) {
-			return -1, nil
-		}
-		if err != nil {
-			return 0, err
-		}
-		if info.Size() != 0 {
-			return info.Size(), nil
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return 0, fmt.Errorf("queue %s stays at 0 bytes", path)
 }
 
 // CheckMsgqLayout proves, without writing, that openpilot uses our layout: msgq.h says what will
@@ -71,9 +63,9 @@ func CheckMsgqLayout() error {
 	if err != nil {
 		return fmt.Errorf("cannot prove the msgq layout: %w", err)
 	}
-	lines := numReadersAny.FindAllString(string(contents), -1)
-	if len(lines) != 1 || !numReadersGood.MatchString(lines[0]) {
-		return fmt.Errorf("%s must have one line '#define NUM_READERS %d', found %q", header, msgqReaders, lines)
+	lines := numReadersPattern.FindAllStringSubmatch(commentPattern.ReplaceAllString(string(contents), " "), -1)
+	if len(lines) != 1 || strings.TrimSpace(lines[0][1]) != strconv.Itoa(msgqReaders) {
+		return fmt.Errorf("%s must define NUM_READERS once, as %d, found %q", header, msgqReaders, lines)
 	}
 	if !gomsgq.IsPrefixedMsgq() {
 		return fmt.Errorf("msgq queues are not prefixed: start mapd with USE_MSGQ_PREFIX=true")
@@ -81,27 +73,59 @@ func CheckMsgqLayout() error {
 
 	dir, filePrefix := queueDir()
 	entries, err := os.ReadDir(dir)
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) { // no folder: no queues yet
 		return fmt.Errorf("cannot list the queues: %w", err)
 	}
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() || !strings.HasPrefix(entry.Name(), filePrefix) || fakeEventName.MatchString(entry.Name()) {
 			continue
 		}
-		size, err := queueFileSize(dir + entry.Name())
-		if err != nil {
-			return err
-		}
-		if size < 0 { // removed since ReadDir
+		info, err := entry.Info()
+		if os.IsNotExist(err) { // removed since ReadDir
 			continue
 		}
-		data := size - msgqHeaderSize
-		want, known := settings.ServiceQueueSize[strings.TrimPrefix(entry.Name(), filePrefix)]
-		// all queue sizes of openpilot are whole KiB, and the headers of 15 and 25 readers differ by 240 bytes
-		if (known && data != int64(want)) || data <= 0 || data%1024 != 0 {
-			return fmt.Errorf("queue %s has %d bytes, that does not fit %d readers: other msgq version or an old queue (a reboot clears it)",
-				dir+entry.Name(), size, msgqReaders)
+		if err != nil {
+			return fmt.Errorf("cannot check queue %s: %w", entry.Name(), err)
 		}
+		if info.Size() == 0 { // its creator is between open and ftruncate; openQueue waits for our own
+			fmt.Fprintf(os.Stderr, "mapd: queue %s has 0 bytes, not checked\n", entry.Name())
+			continue
+		}
+		// all queue sizes of openpilot are whole KiB, and the headers of 15 and 25 readers differ by 240 bytes
+		if info.Size()%1024 != msgqHeaderSize {
+			return fmt.Errorf("queue %s has %d bytes, that does not fit %d readers: other msgq version or an old queue (a reboot clears it)",
+				dir+entry.Name(), info.Size(), msgqReaders)
+		}
+		if name := strings.TrimPrefix(entry.Name(), filePrefix); slices.Contains(queueNames, name) {
+			if err := checkQueue(name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkQueue proves the exact size of one queue that mapd opens. A missing queue is normal.
+func checkQueue(name string) error {
+	dir, filePrefix := queueDir()
+	path, want := dir+filePrefix+name, settings.GetSegmentSize(name)+msgqHeaderSize
+	size := int64(0)
+	for try := 0; size == 0 && try < 50; try++ { // 0 bytes: in the making, wait up to 1 s
+		if try > 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		info, err := os.Stat(path)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("cannot check queue %s: %w", name, err)
+		}
+		size = info.Size()
+	}
+	if size != want {
+		return fmt.Errorf("queue %s has %d bytes, this mapd needs %d (%d readers): other msgq version or an old queue (a reboot clears it)",
+			path, size, want, msgqReaders)
 	}
 	return nil
 }
@@ -112,29 +136,24 @@ func refuse(err error) {
 	os.Exit(layoutExitCode)
 }
 
-// openQueue is the only way mapd and its cli open a queue. The full check runs every time, so the
-// first call is a check before any queue is made, and later calls see processes that started since.
+// openQueue is the only way mapd and its cli open a queue. The first call checks the whole folder,
+// before any queue is made; after that only the queue itself, so a foreign queue cannot end mapd.
 func openQueue(name string) gomsgq.Msgq {
-	if _, known := settings.ServiceQueueSize[name]; !known {
-		refuse(fmt.Errorf("queue %s has no size in settings.ServiceQueueSize", name))
+	if !slices.Contains(queueNames, name) {
+		refuse(fmt.Errorf("queue %s is not in queueNames", name))
 	}
-	if err := CheckMsgqLayout(); err != nil {
+	checkLayoutOnce.Do(func() {
+		if err := CheckMsgqLayout(); err != nil {
+			refuse(err)
+		}
+	})
+	if err := checkQueue(name); err != nil {
 		refuse(err)
 	}
-	size := settings.GetSegmentSize(name)
+	// Accepted gap: Init sets the file size, so another layout made in between is not seen (every build has 25, a reboot clears /dev/shm).
 	msgq := gomsgq.Msgq{}
-	if err := msgq.Init(name, size, msgqReaders); err != nil {
+	if err := msgq.Init(name, settings.GetSegmentSize(name), msgqReaders); err != nil {
 		panic(err)
-	}
-	// Init sets the file size and maps it, but writes no header. Look again before the first write,
-	// at the path that was checked: this also ends mapd if gomsgq used another path.
-	dir, filePrefix := queueDir()
-	got, err := queueFileSize(dir + filePrefix + name)
-	if err != nil {
-		refuse(err)
-	}
-	if got != size+msgqHeaderSize {
-		refuse(fmt.Errorf("queue %s has %d bytes after opening, expected %d", dir+filePrefix+name, got, size+msgqHeaderSize))
 	}
 	return msgq
 }
