@@ -6,7 +6,6 @@ import (
 	"capnproto.org/go/capnp/v3"
 	"github.com/pfeiferj/gomsgq"
 	"pfeifer.dev/mapd/cereal/log"
-	"pfeifer.dev/mapd/settings"
 )
 
 type Reader[T any] func(log.Event) (T, error)
@@ -42,11 +41,7 @@ func (s *Subscriber[T]) Read() (obj T, success bool) {
 }
 
 func NewSubscriber[T any](name string, reader Reader[T], conflate bool, shadow bool) (subscriber Subscriber[T]) {
-	msgq := gomsgq.Msgq{}
-	err := msgq.Init(name, settings.GetSegmentSize(name))
-	if err != nil {
-		panic(err)
-	}
+	msgq := openQueue(name)
 	sub := gomsgq.MsgqSubscriber{}
 	sub.Conflate = conflate
 	sub.Shadow = shadow

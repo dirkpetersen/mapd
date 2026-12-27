@@ -7,7 +7,6 @@ import (
 	"capnproto.org/go/capnp/v3"
 	"github.com/pfeiferj/gomsgq"
 	"pfeifer.dev/mapd/cereal/log"
-	"pfeifer.dev/mapd/settings"
 )
 
 type MessageCreator[T any] func(log.Event) (T, error)
@@ -124,11 +123,7 @@ func (p *Publisher[T]) autoPublishLoop(rate time.Duration) {
 }
 
 func NewPublisher[T any](name string, creator MessageCreator[T]) (publisher Publisher[T]) {
-	msgq := gomsgq.Msgq{}
-	err := msgq.Init(name, settings.GetSegmentSize(name))
-	if err != nil {
-		panic(err)
-	}
+	msgq := openQueue(name)
 	pub := gomsgq.MsgqPublisher{}
 	pub.Init(msgq)
 
