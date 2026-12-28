@@ -134,6 +134,24 @@ func TestCurrentWayEligibleAlternative(t *testing.T) {
 	}
 }
 
+func TestCurrentWayRampBesideFreeway(t *testing.T) {
+	fix := selectionFix(t, 40, 0, 90)
+	ramp := selectionRoad(t, 1, m.NewPosition(40, -0.001), m.NewPosition(40, 0.001))
+	ramp.Way.SetOneWay(true)
+	// Center 27 m away: outside the normal 22.5 m, inside the 33.75 m for a freeway.
+	freeway := selectionRoad(t, 2, m.NewPosition(40.000243, -0.001), m.NewPosition(40.000243, 0.001))
+	freeway.Way.SetOneWay(true)
+	freeway.Way.SetLanes(5)
+	if err := freeway.Way.SetRef("I 5"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := GetCurrentWay(CurrentWay{}, nil, selectionTile(freeway, ramp), fix)
+	requireSelection(t, got, err, custom.WaySelectionType_possible, 1)
+	if freeway.Context() != maps.ContextFreeway {
+		t.Error("the test needs a road with the freeway tolerance")
+	}
+}
+
 func TestCurrentWayGPSDrift(t *testing.T) {
 	road := selectionRoad(t, 1, m.NewPosition(40, -0.001), m.NewPosition(40, 0.001))
 	current := CurrentWay{Way: road, ConfidenceCounter: 4, StableDistance: 2, LastChangeTime: time.Unix(100, 0)}

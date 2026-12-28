@@ -56,7 +56,9 @@ func selectBestWayAdvanced(possibleWays []maps.Way, location log.GpsLocationData
 	bestScore := float32(-1000)
 
 	for _, way := range possibleWays {
-		onWay, err := way.OnWay(location, way.DistanceMultiplier())
+		// The wider freeway tolerance is only for staying on a freeway. Here its
+		// better rank would win over the ramp that the car is on.
+		onWay, err := way.OnWay(location, min(1, way.DistanceMultiplier()))
 		if err != nil || !onWay.OnWay {
 			continue
 		}
