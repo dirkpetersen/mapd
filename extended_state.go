@@ -74,7 +74,9 @@ func (s *ExtendedState) setPath(out custom.MapdExtendedOut) {
 	}
 	pointIdx = 0
 	for _, velocity := range s.state.TargetVelocities {
-		for ; pointIdx < path.Len(); pointIdx++ {
+		// A straight point has no target and no position. Searching for it would
+		// use up the path and leave all later curves without a target.
+		for ; velocity.Velocity > 0 && pointIdx < path.Len(); pointIdx++ {
 			point := path.At(pointIdx)
 			pos := m.NewPosition(point.Latitude(), point.Longitude())
 			if velocity.Pos.Equals(pos) {

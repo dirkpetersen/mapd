@@ -4,6 +4,8 @@ import (
 	"slices"
 	"testing"
 
+	"capnproto.org/go/capnp/v3"
+	"pfeifer.dev/mapd/cereal/custom"
 	m "pfeifer.dev/mapd/math"
 )
 
@@ -45,5 +47,33 @@ func TestCorrectLaneTransitions(t *testing.T) {
 				t.Errorf("corrected offsets (m): got %v, want %v", got, tc.corrected)
 			}
 		})
+	}
+}
+
+func TestPathKeepsCurveAfterStraight(t *testing.T) {
+	path := straightPath([]int{100, 200, 300, 400}, 0)
+	state := State{Path: path, Curvatures: []m.Curvature{
+		{Pos: path.Positions[1]}, // exactly straight
+		{Pos: path.Positions[2], Curvature: .02},
+	}}
+	state.TargetVelocities = state.targetVelocities(state.Curvatures, 2)
+
+	_, seg, err := capnp.NewMessage(capnp.SingleSegment(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := custom.NewRootMapdExtendedOut(seg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&ExtendedState{state: &state}).setPath(out)
+	points, err := out.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []float32{0, 0, 10, 0} {
+		if got := points.At(i).TargetVelocity(); got != want {
+			t.Errorf("target velocity of point %d: got %v, want %v", i, got, want)
+		}
 	}
 }
