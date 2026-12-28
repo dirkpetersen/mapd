@@ -44,11 +44,7 @@ func (s *Subscriber[T]) Read() (obj T, success bool) {
 
 // NewSubscriber opens a queue with the requested conflation and shadow-reader modes.
 func NewSubscriber[T any](name string, reader Reader[T], conflate bool, shadow bool) (subscriber Subscriber[T]) {
-	msgq := gomsgq.Msgq{}
-	err := msgq.Init(name, installedQueueSizes().segmentSize(name), maxReaders())
-	if err != nil {
-		panic(err)
-	}
+	msgq := openQueue(name)
 	sub := gomsgq.MsgqSubscriber{}
 	sub.Conflate = conflate
 	sub.Shadow = shadow

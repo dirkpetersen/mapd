@@ -67,8 +67,9 @@ mapd --msgq-queue-size 31 interactive
 ```
 
 Auto-detection reads `NUM_READERS` from
-`/data/openpilot/msgq_repo/msgq/msgq.h`, falling back to `15` if the header
-cannot be read or a valid positive value cannot be parsed. The capacity is
+`/data/openpilot/msgq_repo/msgq/msgq.h`. `MAPD_OPENPILOT_DIR` selects another
+openpilot folder, for example on a PC. If the header cannot be read or does not
+contain one valid positive value, mapd stops with exit code 78. The capacity is
 chosen when a publisher/subscriber is created; save settings changes and
 restart mapd (and any interactive clients) to apply them to existing queues.
 All processes sharing a queue must use the same capacity.
@@ -79,12 +80,25 @@ the default of `0` and require no migration.
 #### Per-service queue sizes (bytes)
 
 Separate from reader capacity, mapd detects queue sizes once per process for
-both publishers and subscribers. It prefers `/data/openpilot/cereal/services.h`
-and uses `services.py` in the same directory for missing entries, including
-services that use the Python constructor's default size. If a service's size
-cannot be determined, mapd retains its built-in service sizes or the legacy
-10 MiB size on older installations. Restart mapd and interactive clients after
-changing openpilot's service definitions.
+both publishers and subscribers. It looks for `services.h` and `services.py` in
+`openpilot/cereal` and then in `cereal` of the openpilot folder, and uses the
+first of the two folders that has one of these files. It prefers `services.h`
+and uses `services.py` for missing entries, including services that use the
+Python constructor's default size. For a service that is not defined there, and
+on older installations without any sizes, mapd retains its built-in service
+sizes or the legacy 10 MiB size. If other services have a size but the one of a
+service that mapd uses cannot be read, mapd stops with exit code 78. If neither folder has the files, mapd stops with exit code 78,
+unless the reader capacity was set explicitly. Restart mapd and interactive
+clients after changing openpilot's service definitions.
+
+#### Layout check
+Msgq queues do not store their layout. Opening a queue with another reader
+capacity or size truncates it and corrupts the messages of the processes that
+use it. Mapd therefore compares the size of each existing queue with the
+detected layout before it opens the first one. If one does not fit, mapd names
+it, changes nothing and stops with exit code 78. After an openpilot version
+change without a reboot, old queues can still be in `/dev/shm`; a reboot clears
+them.
 
 ### Speed Limit Control Enabled
 When enabled mapd will use the speed limit to determine a suggested speed
