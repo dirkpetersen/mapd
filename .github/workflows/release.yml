@@ -44,3 +44,23 @@ jobs:
         with:
           name: mapd
           path: build/mapd
+
+  # The build runs under emulation on x86, so this is the first run of the file on arm64.
+  check-arm64:
+    needs: release
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: mapd
+          path: build
+
+      - name: Run it with openpilot's queue layout
+        run: |
+          sha256sum build/mapd
+          chmod +x build/mapd
+          .github/scripts/check-arm64.sh build/mapd
